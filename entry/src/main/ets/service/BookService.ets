@@ -43,6 +43,8 @@ export class WindowDocument {
   windowSpan: number = 1;
   windowStart: number = 0;
   windowEnd: number = 0;
+  /** Whole-book progress of the page this document opens on. */
+  targetProgress: number = 0;
   error: string = '';
 }
 
@@ -397,6 +399,47 @@ export class BookService {
   }
 
   /**
+   * Renders the visible text of a body slice without tags or whitespace.
+   * The reader matches saved snippets against its text the same way, so both
+   * sides agree on whether a locator belongs to a window.
+   */
+  private static normalizedText(html: string): string {
+    let out = '';
+    let inTag = false;
+    for (let i = 0; i < html.length; i++) {
+      const code = html.charCodeAt(i);
+      if (inTag) {
+        if (code === 62) {
+          inTag = false;
+        }
+        continue;
+      }
+      if (code === 60) {
+        inTag = true;
+        continue;
+      }
+      if (code === 32 || code === 9 || code === 10 || code === 13 ||
+        code === 0x3000 || code === 0xa0 || code === 0x200b || code === 0xfeff) {
+        continue;
+      }
+      if (code === 38) {
+        const semi = html.indexOf(';', i + 1);
+        if (semi > i && semi <= i + 10) {
+          const name = html.substring(i + 1, semi).toLowerCase();
+          i = semi;
+          if (name !== 'nbsp' && name !== 'ensp' && name !== 'emsp' &&
+            name !== 'thinsp' && name !== 'shy') {
+            out += 'x';
+          }
+          continue;
+        }
+      }
+      out += html.charAt(i);
+    }
+    return out;
+  }
+
+  /**
    * Counts the characters a browser would render between two offsets of the
    * cached XHTML, skipping tags and collapsing entities to a single character.
    * It lets a window boundary fall inside a chapter while its share of the
@@ -653,6 +696,7 @@ export class BookService {
     result.windowSpan = span;
     result.windowStart = start;
     result.windowEnd = end;
+    result.targetProgress = progress;
     return result;
   }
 
@@ -772,7 +816,11 @@ export class BookService {
     const inside = target >= base - 0.000001 && target <= base + span + 0.000001;
     const localTarget = Math.min(Math.max(target, base), base + span);
     const slice = this.bodyHtml.substring(start, end);
-    const keepLocator = inside && locator.length > 0 && slice.indexOf(locator) >= 0;
+    // The reader searches its text whitespace-insensitively, and markup puts
+    // newlines inside snippets. Match the same way here so a saved passage is
+    // not dropped just because its whitespace was collapsed.
+    const keepLocator = inside && locator.length > 0 &&
+      BookService.normalizedText(slice).indexOf(BookService.normalizedText(locator)) >= 0;
     return this.writeWindow(book, settings, base, span, localTarget,
       keepLocator ? locator : '', slice, start, end);
   }
@@ -794,6 +842,7 @@ export class BookService {
       result.windowSpan = span;
       result.windowStart = startOffset;
       result.windowEnd = endOffset;
+      result.targetProgress = targetProgress;
       // Remember which document is on disk. A cold start can then reload it
       // instead of rebuilding a window from an approximate progress value,
       // which used to shift the first page by a few paragraphs.

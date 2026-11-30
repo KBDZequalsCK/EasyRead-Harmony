@@ -634,6 +634,7 @@ struct Index {
     this.webUrl = doc.url;
     // A mounted Web component ignores changes to `src` on this device build,
     // so navigate explicitly while it stays alive behind the loading veil.
+    this.adoptWindowPosition(doc.targetProgress);
     this.webController.loadUrl(doc.url);
     this.armOpenGuard(this.currentBook.id);
   }
@@ -667,8 +668,35 @@ struct Index {
     this.windowEndOffset = doc.windowEnd;
     this.bridge.configJson = doc.configJson;
     this.webUrl = doc.url;
+    this.adoptWindowPosition(doc.targetProgress);
     this.webController.loadUrl(doc.url);
     this.armOpenGuard(this.currentBook.id);
+  }
+
+  /**
+   * Records the page a freshly built window will open on before its WebView
+   * has loaded. Page turns at a window edge reload the document; returning to
+   * the shelf before the new page reports used to keep the previous window's
+   * position and reopening then jumped one page back.
+   */
+  private adoptWindowPosition(target: number): void {
+    if (this.currentBook === null) {
+      return;
+    }
+    const clamped = Math.min(Math.max(target, 0), 1);
+    this.progress = clamped;
+    this.lastRecordedProgress = clamped;
+    this.currentSnippet = '';
+    const book = this.currentBook;
+    book.progress = clamped;
+    book.textProgress = clamped;
+    book.locatorText = '';
+    book.locatorProgress = -1;
+    const shown = this.canonicalPercent(clamped, '');
+    this.shownProgress = shown;
+    const zen = book.source === BookSource.WEBDAV ? shown : -1;
+    LibraryStore.shared().updateProgress(book.id, clamped, clamped, '', clamped, true, zen);
+    LibraryStore.shared().flush();
   }
 
   private jumpInsideWindow(progress: number): boolean {
@@ -841,6 +869,7 @@ struct Index {
       if (book.source === BookSource.WEBDAV) {
         this.zenModel = BookService.shared().peekTextModel(book);
       }
+      const warmLocator = book.locatorText;
       this.books = this.books.slice();
       setTimeout((): void => {
         if (this.currentBookId !== book.id) {
@@ -848,8 +877,15 @@ struct Index {
         }
         console.info('[ER] warm resume ' + book.id + ' p=' + this.progress.toFixed(4) +
           ' ' + (Date.now() - openStarted) + 'ms');
-        this.runJs('window.easyreadPager && window.easyreadPager.goToProgress(' +
-          this.progress + ')');
+        if (warmLocator.length > 0) {
+          // The saved passage identifies the page exactly; the progress value
+          // alone is a fraction and can decode to the previous page.
+          this.runJs('window.easyreadPager && window.easyreadPager.goToAnchor(\'\',' +
+            JSON.stringify(warmLocator) + ',' + this.progress + ')');
+        } else {
+          this.runJs('window.easyreadPager && window.easyreadPager.goToProgress(' +
+            this.progress + ')');
+        }
       }, 0);
       return;
     }
@@ -1272,7 +1308,9 @@ struct Index {
     this.progress = clamped;
     this.currentPage = page;
     this.totalPages = pages;
-    if (locator.length > 0) {
+    // The snippet (a longer passage from the same page) is a better restore
+    // anchor than the short locator; keep it unless the page reported none.
+    if (locator.length > 0 && this.currentSnippet.length === 0) {
       this.currentSnippet = locator;
     }
     const shown = this.canonicalPercent(clamped, locator);
@@ -1360,16 +1398,19 @@ struct Index {
       const pageNode = node.get('page');
       const pagesNode = node.get('pages');
       const locatorNode = node.get('locator');
+      // Take the snippet first: recordPosition refreshes the boot config, and
+      // that config must carry the locator of the page just reported, not the
+      // one left over from the previous page.
+      const snippetNode = node.get('snippet');
+      if (snippetNode !== null && snippetNode.asString().length > 0) {
+        this.currentSnippet = snippetNode.asString();
+      }
       this.recordPosition(
         progressNode !== null ? progressNode.asNumber(0) : this.progress,
         pageNode !== null ? pageNode.asInt(1) : this.currentPage,
         pagesNode !== null ? pagesNode.asInt(1) : this.totalPages,
         locatorNode !== null ? locatorNode.asString() : ''
       );
-      const snippetNode = node.get('snippet');
-      if (snippetNode !== null && snippetNode.asString().length > 0) {
-        this.currentSnippet = snippetNode.asString();
-      }
     } else if (type === 'layout') {
       const pageNode = node.get('page');
       const pagesNode = node.get('pages');
@@ -1414,6 +1455,13 @@ struct Index {
     const mainWindow = AppContext.mainWindow();
     if (mainWindow === null) {
       return;
+    }
+    // The window background shows through the status bar and the gesture bar;
+    // left at its default it paints a white strip above and below the page in
+    // every non-white theme.
+    try {
+      mainWindow.setWindowBackgroundColor(Theme.bg(this.themeName));
+    } catch (error) {
     }
     mainWindow.setWindowSystemBarProperties({
       statusBarColor: Theme.bg(this.themeName),
@@ -2729,7 +2777,6 @@ struct Index {
     .height(52)
     .padding({ left: this.isWide ? 10 : 2, right: 8 })
     .backgroundColor(Theme.bg(this.themeName))
-    .border({ width: { bottom: 1 }, color: Theme.line(this.themeName) })
   }
 
   @Builder
@@ -2925,13 +2972,12 @@ struct Index {
           ? this.comicLabel
           : (this.readerKind === 'html'
             ? (this.pageMode === 'paged'
-              ? this.currentPage + ' / ' + Math.max(1, this.totalPages) + ' · ' +
-                Math.round(this.shownProgress * 100) + '%'
-              : Math.round(this.shownProgress * 100) + '%')
+              ? this.currentPage + ' / ' + Math.max(1, this.totalPages)
+              : '滚动')
             : this.currentPage + ' / ' + Math.max(1, this.totalPages)))
           .fontSize(11)
           .fontColor(Theme.muted(this.themeName))
-          .width(this.readerKind === 'html' && this.pageMode === 'paged' ? 104 : 72)
+          .width(this.readerKind === 'html' && this.pageMode !== 'paged' ? 34 : 78)
         Slider({
           value: this.readerKind === 'comic' ? this.comicIndex :
             (this.readerKind === 'html'
@@ -2991,7 +3037,6 @@ struct Index {
       .height(40)
       .padding({ left: 16, right: 16 })
       .backgroundColor(Theme.bg(this.themeName))
-      .border({ width: { top: 1 }, color: Theme.line(this.themeName) })
     }
   }
 

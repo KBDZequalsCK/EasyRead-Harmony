@@ -4,7 +4,7 @@ import { READER_SCRIPT } from '../reader/ReaderScript';
 
 export class ReaderDocument {
   /** Bumped whenever the cached HTML layout or reader script changes. */
-  static readonly CACHE_VERSION: string = 'r8';
+  static readonly CACHE_VERSION: string = 'r10';
 
   static configJson(book: LibraryBook, settings: ReaderSettings,
     windowBase: number = 0, windowSpan: number = 1,
@@ -83,10 +83,10 @@ html, body {
   --er-line-height: 1.8;
   --er-margin: 0.08;
   --er-gap: 28px;
-  --bg: #fbf8f1;
+  --bg: #fbfaf7;
   --fg: #2c2925;
   --muted: #857d70;
-  --line: #e6dfd2;
+  --line: #e7e1d5;
   --accent: #8a5a2b;
   --font: "Songti SC", "Source Han Serif SC", "Noto Serif CJK SC", serif;
 }

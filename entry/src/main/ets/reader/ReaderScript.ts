@@ -21,6 +21,8 @@ export const READER_SCRIPT: string = `
     nodeMap: new Map(),
     totalChars: 0,
     flatText: '',
+    pageStarts: null,
+    normFlat: null,
     marks: [],
     markIndex: -1,
     suppressReport: false,
@@ -197,6 +199,8 @@ export const READER_SCRIPT: string = `
     }
     state.totalChars = total;
     state.flatText = flat;
+    state.pageStarts = null;
+    state.normFlat = null;
   }
 
   function revealPage() {
@@ -212,6 +216,15 @@ export const READER_SCRIPT: string = `
     }
     var rect = viewport.getBoundingClientRect();
     if (state.mode === 'paged') {
+      // Sampling the caret at the top-left corner is fragile: the first line
+      // is indented, whitespace-only nodes have degenerate rects, and the
+      // caret can snap to the previous column. When the exact first
+      // character of the page is known, report it instead; the same offset
+      // then maps back to the same page when the document is reloaded.
+      var exact = pageStartOffset(state.page);
+      if (exact >= 0 && pageForOffset(exact) === state.page) {
+        return clamp(exact, 0, Math.max(0, state.totalChars - 1));
+      }
       var pagedOffset = offsetAtPoint(rect.left + 12, rect.top + 12);
       if (pagedOffset < 0 || (pagedOffset === 0 && state.page > 0)) {
         pagedOffset = Math.floor(state.page / Math.max(1, state.pages) * state.totalChars);
@@ -224,6 +237,65 @@ export const READER_SCRIPT: string = `
       return Math.floor(clamp(viewport.scrollTop / max, 0, 1) * state.totalChars);
     }
     return clamp(offset, 0, Math.max(0, state.totalChars - 1));
+  }
+
+  /** Column that a character is laid out in, -1 when it cannot be measured. */
+  function columnAtOffset(offset) {
+    var rect = rectForOffset(offset);
+    if (!rect) {
+      return -1;
+    }
+    var base = paged.getBoundingClientRect();
+    var x = rect.left - base.left;
+    if (x < -state.step / 2) {
+      return -1;
+    }
+    return Math.floor((x + 1) / Math.max(1, state.step));
+  }
+
+  /**
+   * Finds the first character of a page by binary search: a character's
+   * column never decreases with its offset, so the search is exact and does
+   * not depend on caret hit-testing. Results are cached per layout because
+   * the reported progress must stay stable across page turns.
+   */
+  function pageStartOffset(page) {
+    if (state.mode !== 'paged' || state.totalChars <= 0 || state.pages <= 0) {
+      return -1;
+    }
+    var index = clamp(page, 0, state.pages - 1);
+    if (index === 0) {
+      return 0;
+    }
+    if (state.pageStarts === null) {
+      state.pageStarts = {};
+    }
+    var cached = state.pageStarts[index];
+    if (typeof cached === 'number' && cached >= 0) {
+      return cached;
+    }
+    var found = -1;
+    var a = 0;
+    var b = state.totalChars - 1;
+    while (a <= b) {
+      var middle = Math.floor((a + b) / 2);
+      var column = columnAtOffset(middle);
+      if (column < 0) {
+        a = middle + 1;
+        continue;
+      }
+      if (column >= index) {
+        found = middle;
+        b = middle - 1;
+      } else {
+        a = middle + 1;
+      }
+    }
+    if (found < 0) {
+      return -1;
+    }
+    state.pageStarts[index] = found;
+    return found;
   }
 
   function entryFor(offset) {
@@ -336,7 +408,7 @@ export const READER_SCRIPT: string = `
       ' took=' + Math.round(performance.now() - startedAt) + 'ms at ' + Math.round(performance.now()) + 'ms' });
     var target = 0;
     if (previousProgress >= 0) {
-      target = pageForOffset(Math.floor(previousProgress * state.totalChars));
+      target = pageForOffset(Math.round(previousProgress * state.totalChars));
     } else {
       target = initialPage();
     }
@@ -351,42 +423,117 @@ export const READER_SCRIPT: string = `
     var localTarget = initialLocalProgress();
     if (config.locatorText && config.locatorText.length > 0) {
       var offset = findTextOffset(config.locatorText, localTarget);
-      if (offset >= 0) {
+      if (offset >= 0 && locatorUsable(offset, localTarget)) {
         return pageForOffset(offset);
       }
     }
     if (localTarget <= 0) {
       return 0;
     }
-    return pageForOffset(Math.floor(localTarget * state.totalChars));
+    // Round instead of floor: the saved progress was produced by dividing an
+    // exact character offset by totalChars, so flooring can land on the last
+    // character of the previous page and reopen one page early.
+    return pageForOffset(Math.round(localTarget * state.totalChars));
+  }
+
+  /**
+   * Whitespace-insensitive view of the window text. Snippets are stored with
+   * their whitespace collapsed, and markup inserts newlines and indentation
+   * between text nodes, so a literal search for a saved snippet very often
+   * finds nothing and the reader falls back to an approximate page.
+   */
+  function normalizedFlat() {
+    if (state.normFlat !== null) {
+      return state.normFlat;
+    }
+    var flat = state.flatText;
+    var chars = '';
+    var offsets = [];
+    for (var i = 0; i < flat.length; i++) {
+      var code = flat.charCodeAt(i);
+      if (code === 32 || code === 9 || code === 10 || code === 13 ||
+        code === 0x3000 || code === 0xa0 || code === 0x200b || code === 0xfeff) {
+        continue;
+      }
+      chars += flat.charAt(i);
+      offsets.push(i);
+    }
+    state.normFlat = { text: chars, offsets: offsets };
+    return state.normFlat;
+  }
+
+  function nearestOccurrence(haystack, needle, expected) {
+    var best = -1;
+    var bestDistance = Infinity;
+    var from = 0;
+    while (from < haystack.length) {
+      var at = haystack.indexOf(needle, from);
+      if (at < 0) {
+        break;
+      }
+      var distance = Math.abs(at - expected);
+      if (distance < bestDistance) {
+        best = at;
+        bestDistance = distance;
+      }
+      from = at + 1;
+    }
+    return best;
   }
 
   function findTextOffset(needle, nearProgress) {
-    if (!needle || needle.length === 0) {
+    if (!needle || needle.length === 0 || state.totalChars <= 0) {
       return -1;
     }
-    var target = nearProgress * state.totalChars;
-    var best = -1;
-    var bestDistance = Infinity;
-    for (var i = 0; i < state.charMap.length; i++) {
-      var item = state.charMap[i];
-      var text = item.node.nodeValue || '';
-      var from = 0;
-      while (from < text.length) {
-        var index = text.indexOf(needle, from);
-        if (index < 0) {
-          break;
-        }
-        var absolute = item.start + index;
-        var distance = Math.abs(absolute - target);
-        if (distance < bestDistance) {
-          best = absolute;
-          bestDistance = distance;
-        }
-        from = index + Math.max(1, needle.length);
+    var norm = normalizedFlat();
+    if (norm.text.length === 0) {
+      return -1;
+    }
+    var expected = clamp(nearProgress, 0, 1) * norm.text.length;
+    var cleaned = needle.replace(/[\\s\\u3000\\u00a0\\u200b\\ufeff]/g, '');
+    if (cleaned.length === 0) {
+      return -1;
+    }
+    // Try the whole snippet first, then shorter prefixes. A snippet that was
+    // cut mid-character or that runs into the next window still restores the
+    // right page through its first characters.
+    var candidates = [cleaned];
+    if (cleaned.length > 24) {
+      candidates.push(cleaned.substring(0, 24));
+    }
+    if (cleaned.length > 12) {
+      candidates.push(cleaned.substring(0, 12));
+    }
+    for (var c = 0; c < candidates.length; c++) {
+      var candidate = candidates[c];
+      var hit = nearestOccurrence(norm.text, candidate, expected);
+      if (hit >= 0) {
+        return norm.offsets[hit];
       }
     }
-    return best;
+    return -1;
+  }
+
+  /**
+   * A locator only refines the saved progress; it must not override it. An
+   * older build could store a passage from elsewhere in the window (for
+   * example the window's opening lines) together with the current page's
+   * progress. Trusting that passage blindly would jump dozens of pages away,
+   * so a hit far from the progress-implied offset is treated as a miss.
+   */
+  function locatorUsable(offset, localProgress) {
+    if (state.totalChars <= 0) {
+      return true;
+    }
+    var expected = clamp(localProgress, 0, 1) * state.totalChars;
+    var tolerance = Math.max(600, state.totalChars * 0.06);
+    var delta = Math.abs(offset - expected);
+    if (delta <= tolerance) {
+      return true;
+    }
+    post({ type: 'diag', message: 'locator ignored: off by ' + Math.round(delta) +
+      ' chars (offset=' + offset + ' expected=' + Math.round(expected) + ')' });
+    return false;
   }
 
   function layoutScroll(keepPosition) {
@@ -421,7 +568,7 @@ export const READER_SCRIPT: string = `
     var localTarget = initialLocalProgress();
     if (config.locatorText) {
       var offset = findTextOffset(config.locatorText, localTarget);
-      if (offset >= 0) {
+      if (offset >= 0 && locatorUsable(offset, localTarget)) {
         scrollToOffset(offset);
         finish();
         return;
@@ -532,10 +679,20 @@ export const READER_SCRIPT: string = `
     }
   }
 
+  /**
+   * Jumps to a chapter, bookmark or resume position given as a whole-book
+   * progress value. The locator (a snippet of the passage) wins when it can
+   * be found; the progress fallback converts through the window fraction.
+   */
   function goToAnchor(anchorId, locatorText, progress) {
+    var global = typeof progress === 'number' ? clamp(progress, 0, 1) : 0;
+    var local = localProgressOf(global);
     var offset = -1;
     if (locatorText && locatorText.length > 0) {
-      offset = findTextOffset(locatorText, progress || 0);
+      offset = findTextOffset(locatorText, local);
+      if (offset >= 0 && !locatorUsable(offset, local)) {
+        offset = -1;
+      }
     }
     if (offset < 0 && anchorId) {
       var element = document.getElementById(anchorId);
@@ -555,8 +712,8 @@ export const READER_SCRIPT: string = `
         return;
       }
     }
-    if (offset < 0 && progress > 0) {
-      offset = Math.floor(progress * state.totalChars);
+    if (offset < 0 && global > 0) {
+      offset = Math.round(local * state.totalChars);
     }
     if (offset < 0) {
       return;
@@ -877,7 +1034,7 @@ export const READER_SCRIPT: string = `
     applyTypography();
     if (state.mode === 'paged') {
       layout(false);
-      goToPage(pageForOffset(Math.floor(progress * state.totalChars)));
+      goToPage(pageForOffset(Math.round(progress * state.totalChars)));
     } else {
       layoutScroll();
       scrollToOffset(Math.floor(progress * state.totalChars));
@@ -890,7 +1047,7 @@ export const READER_SCRIPT: string = `
     config.columns = value;
     if (state.mode === 'paged') {
       layout(false);
-      goToPage(pageForOffset(Math.floor(progress * state.totalChars)));
+      goToPage(pageForOffset(Math.round(progress * state.totalChars)));
     }
     reportPosition(true);
   }
@@ -904,7 +1061,10 @@ export const READER_SCRIPT: string = `
       requestWindowAt(global);
       return;
     }
-    var offset = Math.floor(localProgressOf(global) * state.totalChars);
+    // Rounding matters: reported progress comes from an exact character
+    // offset, and flooring the reconstructed offset can land on the previous
+    // page when floating-point error makes it one character short.
+    var offset = Math.round(localProgressOf(global) * state.totalChars);
     if (state.mode === 'paged') {
       goToPage(pageForOffset(offset));
     } else {
@@ -934,7 +1094,7 @@ export const READER_SCRIPT: string = `
       reportPosition(true);
     } else {
       layout(false);
-      goToPage(pageForOffset(Math.floor(target * state.totalChars)));
+      goToPage(pageForOffset(Math.round(target * state.totalChars)));
     }
   }
 
