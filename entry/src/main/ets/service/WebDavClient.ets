@@ -434,6 +434,19 @@ export class WebDavClient {
     return info;
   }
 
+  /** Reads one historical snapshot by its folder name, or null when absent. */
+  async snapshotNode(name: string): Promise<JsonNode | null> {
+    const bytes = await this.get('snapshots/' + name + '/readerzen.json');
+    if (bytes === null) {
+      return null;
+    }
+    try {
+      return JsonCodec.parse(new util.TextDecoder('utf-8').decodeWithStream(bytes));
+    } catch (error) {
+      return null;
+    }
+  }
+
   async testConnection(): Promise<number> {
     await this.ensureRoot();
     return (await this.snapshotNames()).length;

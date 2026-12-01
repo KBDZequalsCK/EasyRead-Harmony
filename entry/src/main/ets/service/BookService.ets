@@ -158,11 +158,13 @@ export class BookService {
       if (body.length > 0) {
         prepared.kind = 'html';
         prepared.chapters = cached.chapters;
-        if (cached.title.length > 0) {
-          book.title = cached.title;
-        }
-        if (cached.author.length > 0) {
-          book.author = cached.author;
+        if (!book.metadataEdited) {
+          if (cached.title.length > 0) {
+            book.title = cached.title;
+          }
+          if (cached.author.length > 0) {
+            book.author = cached.author;
+          }
         }
         this.useBody(book.id, body, css, cached.chapters, cached.chars);
         // After a cold start the app has no WebView to carry the laid-out
@@ -215,11 +217,13 @@ export class BookService {
     }
     prepared.kind = 'html';
 
-    if (rendered.title.length > 0) {
-      book.title = rendered.title;
-    }
-    if (rendered.author.length > 0) {
-      book.author = rendered.author;
+    if (!book.metadataEdited) {
+      if (rendered.title.length > 0) {
+        book.title = rendered.title;
+      }
+      if (rendered.author.length > 0) {
+        book.author = rendered.author;
+      }
     }
     LibraryStore.shared().scheduleSave();
 
@@ -1221,11 +1225,13 @@ export class BookService {
           }
         }
       }
-      if (rendered.title.length > 0) {
-        book.title = rendered.title;
-      }
-      if (rendered.author.length > 0) {
-        book.author = rendered.author;
+      if (!book.metadataEdited) {
+        if (rendered.title.length > 0) {
+          book.title = rendered.title;
+        }
+        if (rendered.author.length > 0) {
+          book.author = rendered.author;
+        }
       }
       LibraryStore.shared().scheduleSave();
     } catch (error) {

@@ -207,6 +207,7 @@ export class ZenSyncService {
 
   private static matchIndex(book: LibraryBook, files: JsonNode[], localBytes: number): number {
     const format = book.format.toLowerCase();
+    const bookObjectID = book.objectID.trim();
     const candidates: MatchCandidate[] = [];
     for (let index = 0; index < files.length; index++) {
       const entry = files[index];
@@ -218,12 +219,19 @@ export class ZenSyncService {
       const displayName = ZenSyncService.str(entry, 'displayName', '');
       const score = ZenSyncService.nameScore(book.title, displayName);
       const sizeMatches = ZenSyncService.remoteSizeMatches(entry, localBytes);
-      if (score <= 0 && !sizeMatches) {
+      // The object ID survives a title/author edit, so it keeps a renamed
+      // cloud book matched even when the display name no longer agrees.
+      const idMatches = bookObjectID.length > 0 &&
+        ZenSyncService.str(entry, 'objectID', '').trim() === bookObjectID;
+      if (score <= 0 && !sizeMatches && !idMatches) {
         continue;
       }
       let total = 10 + score;
       if (sizeMatches) {
         total += 25;
+      }
+      if (idMatches) {
+        total += 100;
       }
       if (ZenSyncService.authorMatches(book.author, ZenSyncService.str(entry, 'author', ''))) {
         total += 8;
@@ -267,6 +275,120 @@ export class ZenSyncService {
       return liveBest.index;
     }
     return anyBest !== null ? anyBest.index : -1;
+  }
+
+  /**
+   * ZenReader purges a removed `files` entry once its retention window ends
+   * and keeps only a `tombstones` record with the file's objectID. Collect
+   * them so a deletion still propagates when the entry is already gone.
+   */
+  private static tombstones(root: JsonNode): Map<string, number> {
+    const ids: Map<string, number> = new Map<string, number>();
+    const tombstones = root.get('tombstones');
+    if (tombstones === null || tombstones.kind !== JsonKind.ARRAY) {
+      return ids;
+    }
+    for (let i = 0; i < tombstones.arrayValue.length; i++) {
+      const tombstone = tombstones.arrayValue[i];
+      const entity = ZenSyncService.str(tombstone, 'entity', 'file').trim().toLowerCase();
+      if (entity !== 'file') {
+        continue;
+      }
+      const objectID = ZenSyncService.str(tombstone, 'objectID', '').trim();
+      if (objectID.length === 0) {
+        continue;
+      }
+      const deletedAt = ZenSyncService.int(tombstone, 'deletedAt', 0);
+      // Keep the earliest tombstone when the phone appends duplicates.
+      const previous = ids.get(objectID);
+      if (previous === undefined || (deletedAt > 0 && (previous <= 0 || deletedAt < previous))) {
+        ids.set(objectID, deletedAt);
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * A tombstone hides an object unless the snapshot also carries an entry
+   * updated after the deletion (a deliberate re-add after a restore).
+   */
+  private static isTombstoned(ids: Map<string, number>, objectID: string,
+    entryUpdatedAt: number): boolean {
+    if (objectID.length === 0) {
+      return false;
+    }
+    const deletedAt = ids.get(objectID);
+    if (deletedAt === undefined) {
+      return false;
+    }
+    return deletedAt <= 0 || entryUpdatedAt <= deletedAt;
+  }
+
+  /** True for files that EasyRead downloaded from the WebDAV library. */
+  private static isCloudCachePath(path: string): boolean {
+    return path.indexOf(AppPaths.cloudBooks() + '/') === 0;
+  }
+
+  /**
+   * A phone can purge a removed entry after its retention window, leaving
+   * only a tombstone with the objectID. Older snapshots still contain that
+   * entry, so read them once to map a legacy shelf book (which has no stored
+   * objectID yet) to the deleted cloud object by name and size. Stop after a
+   * few snapshots or when every tombstoned object has been found.
+   */
+  private async purgedEntries(client: WebDavClient, latestName: string,
+    tombstonedObjects: Map<string, number>): Promise<JsonNode[]> {
+    const entries: JsonNode[] = [];
+    if (tombstonedObjects.size === 0) {
+      return entries;
+    }
+    let names: string[] = [];
+    try {
+      names = await client.snapshotNames();
+    } catch (error) {
+      return entries;
+    }
+    const latestDate = ZenSyncService.dateFromSnapshot(latestName);
+    const found: Map<string, boolean> = new Map<string, boolean>();
+    let examined = 0;
+    for (let i = 0; i < names.length && examined < 8; i++) {
+      const name = names[i];
+      if (name === latestName) {
+        continue;
+      }
+      const date = ZenSyncService.dateFromSnapshot(name);
+      if (latestDate > 0 && date > latestDate) {
+        continue;
+      }
+      examined += 1;
+      let node: JsonNode | null = null;
+      try {
+        node = await client.snapshotNode(name);
+      } catch (error) {
+        node = null;
+      }
+      if (node === null) {
+        continue;
+      }
+      const files = node.get('files');
+      if (files === null || files.kind !== JsonKind.ARRAY) {
+        continue;
+      }
+      for (let j = 0; j < files.arrayValue.length; j++) {
+        const entry = files.arrayValue[j];
+        const objectID = ZenSyncService.str(entry, 'objectID', '').trim();
+        if (objectID.length === 0 || !tombstonedObjects.has(objectID) ||
+          found.get(objectID) !== undefined) {
+          continue;
+        }
+        found.set(objectID, true);
+        entries.push(entry);
+      }
+      if (found.size >= tombstonedObjects.size) {
+        break;
+      }
+    }
+    return entries;
   }
 
   private static webdavPath(entry: JsonNode): string {
@@ -480,6 +602,7 @@ export class ZenSyncService {
       throw new WebDavError('云端快照缺少书籍列表');
     }
     const files = filesNode.arrayValue;
+    const tombstonedObjects = ZenSyncService.tombstones(root);
     result.remoteSnapshot = latest !== null ? latest.name : '';
     result.totalRemoteBooks = files.length;
     const store = LibraryStore.shared();
@@ -493,7 +616,8 @@ export class ZenSyncService {
     const transferBooks = !uploadMode;
 
     if (transferBooks) {
-      const downloaded = await this.downloadMissingBooks(client, files, result, onProgress);
+      const downloaded = await this.downloadMissingBooks(client, files,
+        tombstonedObjects, result, onProgress);
       if (downloaded > 0) {
         dirty = false;
       }
@@ -505,14 +629,74 @@ export class ZenSyncService {
 
     const removalIds: string[] = [];
     const shelf = store.bySource('jianguoyun');
+    // 极简阅读 / ZenReader signals a deletion in two ways: the entry stays in
+    // `files` with isRemove = 1 until its retention window ends, then it is
+    // purged entirely and only a `tombstones` record with the objectID
+    // remains. The phone does exactly that after syncing this shelf, so a
+    // real cloud snapshot can legitimately contain no entry for a deleted
+    // book. A book EasyRead downloaded from (or uploaded to) the cloud is a
+    // mirror of that library, so its absence means the cloud copy is gone.
+    // An empty snapshot is a fresh or different remote folder, not a
+    // deletion, and must not wipe the whole shelf; tombstone matching above
+    // still handles books whose object ID is known.
+    const latestCreatedAt = latest !== null ? ZenSyncService.dateFromSnapshot(latest.name) : 0;
+    const canSweepPurged = latest !== null && files.length > 0;
+    let needsPurgedHistory = false;
+    // Tombstones are written at deletion time and survive the later purge, so
+    // they also identify legacy (objectID-less) shelf records when the purge
+    // left no files entries at all. Books imported after the deletion are
+    // protected by the addedAt check below.
+    if (tombstonedObjects.size > 0) {
+      for (let i = 0; i < shelf.length; i++) {
+        const book = shelf[i];
+        if (book.objectID.length === 0 && ZenSyncService.isCloudCachePath(book.path) &&
+          ZenSyncService.matchIndex(book, files, FileService.size(book.path)) < 0) {
+          needsPurgedHistory = true;
+          break;
+        }
+      }
+    }
+    const purged = needsPurgedHistory ?
+      await this.purgedEntries(client, latest !== null ? latest.name : '', tombstonedObjects) : [];
     for (let i = 0; i < shelf.length; i++) {
       const book = shelf[i];
       const localBytes = FileService.size(book.path);
       const index = ZenSyncService.matchIndex(book, files, localBytes);
       if (index < 0) {
+        if (tombstonedObjects.has(book.objectID)) {
+          removalIds.push(book.id);
+        } else if (canSweepPurged && book.objectID.length > 0 &&
+          ZenSyncService.isCloudCachePath(book.path)) {
+          removalIds.push(book.id);
+        } else if (book.objectID.length === 0 && purged.length > 0) {
+          // Legacy records predate objectID tracking. Match the deleted entry
+          // from an older snapshot, but never a local file imported after the
+          // deletion (that is a deliberate re-add pending upload).
+          const purgedIndex = ZenSyncService.matchIndex(book, purged, localBytes);
+          if (purgedIndex >= 0) {
+            const purgedID = ZenSyncService.str(purged[purgedIndex], 'objectID', '').trim();
+            const deletedAt = tombstonedObjects.get(purgedID);
+            const deletionTime = deletedAt !== undefined && deletedAt > 0 ? deletedAt : latestCreatedAt;
+            if (deletionTime <= 0 || book.addedAt <= deletionTime) {
+              removalIds.push(book.id);
+            }
+          }
+        }
         continue;
       }
-      if (ZenSyncService.int(files[index], 'isRemove', 0) !== 0) {
+      const entry = files[index];
+      const entryObjectID = ZenSyncService.str(entry, 'objectID', '').trim();
+      if (ZenSyncService.int(entry, 'isRemove', 0) !== 0) {
+        removalIds.push(book.id);
+        continue;
+      }
+      // Remember the object ID so a later tombstone-only snapshot still
+      // matches this shelf record after the phone purged the files entry.
+      if (entryObjectID.length > 0 && book.objectID !== entryObjectID) {
+        book.objectID = entryObjectID;
+      }
+      if (ZenSyncService.isTombstoned(tombstonedObjects, entryObjectID,
+        ZenSyncService.int(entry, 'updatedAt', 0))) {
         removalIds.push(book.id);
       }
     }
@@ -689,6 +873,9 @@ export class ZenSyncService {
     }
     const entry = files[index];
     const objectID = ZenSyncService.str(entry, 'objectID', '').trim();
+    if (objectID.length > 0) {
+      book.objectID = objectID;
+    }
     const now = Date.now();
     entry.set('isRemove', JsonNode.number(1));
     entry.set('deleteDate', JsonNode.number(now));
@@ -751,7 +938,7 @@ export class ZenSyncService {
   }
 
   private async downloadMissingBooks(client: WebDavClient, files: JsonNode[],
-    result: SyncResult,
+    tombstonedObjects: Map<string, number>, result: SyncResult,
     onProgress: ((stage: string, done: number, total: number) => void) | null): Promise<number> {
     const store = LibraryStore.shared();
     const matched: number[] = [];
@@ -778,6 +965,12 @@ export class ZenSyncService {
         continue;
       }
       seen.set(objectID, true);
+      if (ZenSyncService.isTombstoned(tombstonedObjects, objectID,
+        ZenSyncService.int(entry, 'updatedAt', 0))) {
+        // A live-looking entry can survive in an older snapshot after the
+        // phone has already tombstoned the same object; never resurrect it.
+        continue;
+      }
       const fileType = ZenSyncService.str(entry, 'fileType', '').toLowerCase();
       if (supported.indexOf(fileType) < 0) {
         result.transferSkipped += 1;
@@ -847,6 +1040,7 @@ export class ZenSyncService {
       book.path = item.localPath;
       book.size = FileService.size(item.localPath);
       book.source = 'jianguoyun';
+      book.objectID = item.objectID;
       book.addedAt = ZenSyncService.int(entry, 'createDate', Date.now());
       const percent = ZenSyncService.zenPercent(entry);
       if (book.format === 'PDF') {
@@ -941,6 +1135,7 @@ export class ZenSyncService {
         }
         const entry = this.uploadedEntry(item, accountKey, pushDate);
         files.push(entry);
+        item.book.objectID = item.objectID;
         uploaded += 1;
       } catch (error) {
         result.failures.push(item.book.title + '：' + ZenSyncService.errorText(error));

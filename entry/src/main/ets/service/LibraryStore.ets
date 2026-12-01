@@ -132,6 +132,9 @@ export class LibraryStore {
     book.coverPath = LibraryStore.stringField(node, 'coverPath');
     book.pageCount = LibraryStore.numberField(node, 'pageCount', 0);
     book.zenProgress = LibraryStore.numberField(node, 'zenProgress', -1);
+    book.objectID = LibraryStore.stringField(node, 'objectID');
+    const metadataEdited = node.get('metadataEdited');
+    book.metadataEdited = metadataEdited !== null ? metadataEdited.asBool(false) : false;
     if (book.title.length === 0) {
       const name = FileService.fileName(book.path);
       const dot = name.lastIndexOf('.');
@@ -182,6 +185,8 @@ export class LibraryStore {
       node.set('coverPath', JsonNode.string(book.coverPath));
       node.set('pageCount', JsonNode.number(book.pageCount));
       node.set('zenProgress', JsonNode.number(book.zenProgress));
+      node.set('objectID', JsonNode.string(book.objectID));
+      node.set('metadataEdited', JsonNode.bool(book.metadataEdited));
       list.arrayValue.push(node);
     }
     root.set('books', list);

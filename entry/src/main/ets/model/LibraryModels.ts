@@ -36,6 +36,14 @@ export class LibraryBook {
   locatorProgress: number = -1;
   coverPath: string = '';
   pageCount: number = 0;
+  /** ZenReader file object ID, used to match cloud tombstones. */
+  objectID: string = '';
+  /**
+   * True after the user edits the title/author in the shelf. Opening or
+   * re-rendering the book extracts embedded metadata again, so this flag
+   * keeps the user's choice from being overwritten.
+   */
+  metadataEdited: boolean = false;
   /**
    * ZenReader's own chapter-weighted percentage (0..1) for WebDAV books.
    * The local progress above stays a character/page fraction for reopening;

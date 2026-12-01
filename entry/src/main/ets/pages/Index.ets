@@ -1,4 +1,5 @@
 import { display, promptAction } from '@kit.ArkUI';
+import { OpenLinkOptions } from '@kit.AbilityKit';
 import { webview } from '@kit.ArkWeb';
 import { picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
@@ -12,6 +13,7 @@ import { FolderService } from '../service/FolderService';
 import { SettingsStore } from '../service/SettingsStore';
 import { BookmarkStore } from '../service/BookmarkStore';
 import { BookService, PreparedBook } from '../service/BookService';
+import { BookLocationService } from '../service/BookLocationService';
 import { ReaderDocument } from '../service/ReaderDocument';
 import { ZenSyncService } from '../service/ZenSyncService';
 import { ZenTextLocator } from '../service/ZenTextLocator';
@@ -110,6 +112,9 @@ struct Index {
   @State newNoteText: string = '';
   @State editingBookmarkId: string = '';
   @State editingNoteText: string = '';
+  @State editBookId: string = '';
+  @State editBookTitle: string = '';
+  @State editBookAuthor: string = '';
   @State pdfCount: number = 0;
   @State privacyAccepted: boolean = false;
   @State privacyDeclined: boolean = false;
@@ -269,6 +274,11 @@ struct Index {
       ' armed=' + this.backExitAt);
     if (!this.privacyAccepted) {
       return false;
+    }
+    if (this.editBookId.length > 0) {
+      this.cancelBookEdit();
+      this.backExitAt = 0;
+      return true;
     }
     if (this.panel.length > 0) {
       this.panel = '';
@@ -1874,6 +1884,43 @@ struct Index {
     this.searchQuery = '';
   }
 
+  private beginBookEdit(book: LibraryBook): void {
+    this.editBookId = book.id;
+    this.editBookTitle = book.title;
+    this.editBookAuthor = book.author;
+  }
+
+  private cancelBookEdit(): void {
+    this.editBookId = '';
+    this.editBookTitle = '';
+    this.editBookAuthor = '';
+  }
+
+  private saveBookEdit(): void {
+    if (this.editBookId.length === 0) {
+      return;
+    }
+    const title = this.editBookTitle.trim();
+    if (title.length === 0) {
+      promptAction.showToast({ message: '书名不能为空' });
+      return;
+    }
+    const book = LibraryStore.shared().find(this.editBookId);
+    if (book === null) {
+      this.cancelBookEdit();
+      promptAction.showToast({ message: '这本书已不在书架' });
+      return;
+    }
+    book.title = title;
+    book.author = this.editBookAuthor.trim();
+    // Keep this choice when the reader later extracts embedded metadata again.
+    book.metadataEdited = true;
+    LibraryStore.shared().flush();
+    this.cancelBookEdit();
+    this.refreshBooks();
+    promptAction.showToast({ message: '书名和作者已更新' });
+  }
+
   private async showBookMenu(book: LibraryBook): Promise<void> {
     try {
       const buttons: [
@@ -1883,17 +1930,20 @@ struct Index {
         promptAction.Button?,
         promptAction.Button?,
         promptAction.Button?
-      ] = [{ text: '打开', color: Theme.accent(this.themeName) }];
-      const actions: string[] = ['open'];
+      ] = [
+        { text: '编辑书名和作者', color: Theme.accent(this.themeName) },
+        { text: '打开本地文件位置', color: Theme.accent(this.themeName) }
+      ];
+      const actions: string[] = ['edit', 'reveal'];
       if (book.source === BookSource.JIANGUOYUN) {
-        buttons[1] = { text: '删除本地副本', color: Theme.muted(this.themeName) };
+        buttons[2] = { text: '删除本地副本', color: Theme.muted(this.themeName) };
         actions.push('delete-local');
-        buttons[2] = { text: '从云端删除并移出书架', color: '#B04A3A' };
+        buttons[3] = { text: '从云端删除并移出书架', color: '#B04A3A' };
         actions.push('delete-cloud');
       } else {
-        buttons[1] = { text: '移出书架', color: Theme.muted(this.themeName) };
+        buttons[2] = { text: '移出书架', color: Theme.muted(this.themeName) };
         actions.push('remove');
-        buttons[2] = { text: '删除本地文件', color: '#B04A3A' };
+        buttons[3] = { text: '删除本地文件', color: '#B04A3A' };
         actions.push('delete-local');
       }
       const response = await this.getUIContext().getPromptAction().showActionMenu({
@@ -1901,8 +1951,10 @@ struct Index {
         buttons: buttons
       });
       const action = response.index >= 0 && response.index < actions.length ? actions[response.index] : '';
-      if (action === 'open') {
-        this.openBook(book);
+      if (action === 'edit') {
+        this.beginBookEdit(book);
+      } else if (action === 'reveal') {
+        await this.revealBookLocation(book);
       } else if (action === 'remove') {
         BookmarkStore.shared().removeForBook(book.id);
         LibraryStore.shared().remove(book.id);
@@ -1951,6 +2003,33 @@ struct Index {
         }
       }
     } catch (error) {
+    }
+  }
+
+  /**
+   * The shelf keeps books inside the app sandbox, which the system file
+   * manager cannot browse. Export a readable copy into the app's Download
+   * directory and let the file manager show that folder, so the long-press
+   * action really lands on the book's file.
+   */
+  private async revealBookLocation(book: LibraryBook): Promise<void> {
+    const result = await BookLocationService.shared().prepare(book);
+    if (result.error.length > 0) {
+      promptAction.showToast({ message: result.error });
+      return;
+    }
+    if (result.copied) {
+      promptAction.showToast({ message: '已导出到系统「下载」：' + result.fileName });
+    }
+    try {
+      const options: OpenLinkOptions = {
+        parameters: {
+          'fileUri': result.directoryUri
+        }
+      };
+      await AppContext.abilityContext().openLink('filemanager://openDirectory', options);
+    } catch (error) {
+      promptAction.showToast({ message: '请在系统文件管理的「下载」中查看：' + result.fileName });
     }
   }
 
@@ -2550,7 +2629,8 @@ struct Index {
                 })
               }
             }, (book: LibraryBook): string => book.id + ':' +
-              Math.round(book.displayProgress() * 100) + ':' + book.progressUpdatedAt)
+              Math.round(book.displayProgress() * 100) + ':' + book.progressUpdatedAt +
+              ':' + book.title + ':' + book.author)
           }
           .width('100%')
           .height('100%')
@@ -2584,7 +2664,7 @@ struct Index {
               }
             }, (book: LibraryBook): string => book.id + ':' +
               Math.round(book.displayProgress() * 100) + ':' +
-              (book.coverPath.length > 0 ? 'c' : '') + ':' + book.title.length)
+              (book.coverPath.length > 0 ? 'c' : '') + ':' + book.title + ':' + book.author)
           }
           .columnsTemplate(this.isWide ? '1fr 1fr' : '1fr 1fr 1fr')
           .columnsGap(14)
@@ -4334,6 +4414,122 @@ struct Index {
   }
 
   @Builder
+  editBookOverlay() {
+    Stack({ alignContent: Alignment.Center }) {
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#66000000')
+        .onClick((): void => {
+          this.cancelBookEdit();
+        })
+
+      Column({ space: 16 }) {
+        Row() {
+          Column({ space: 3 }) {
+            Text('编辑书名和作者')
+              .fontSize(19)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Theme.fg(this.themeName))
+              .fontFamily('serif')
+            Text('只修改书架显示信息，不修改原书文件。')
+              .fontSize(11)
+              .fontColor(Theme.muted(this.themeName))
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+          Text('×')
+            .fontSize(18)
+            .fontColor(Theme.muted(this.themeName))
+            .width(32)
+            .height(32)
+            .textAlign(TextAlign.Center)
+            .backgroundColor(Theme.card(this.themeName))
+            .borderRadius(16)
+            .onClick((): void => {
+              this.cancelBookEdit();
+            })
+        }
+        .width('100%')
+
+        Column({ space: 6 }) {
+          Text('书名')
+            .fontSize(10)
+            .fontColor(Theme.muted(this.themeName))
+            .letterSpacing(0.5)
+          TextInput({ text: this.editBookTitle, placeholder: '输入书名' })
+            .fontSize(14)
+            .fontColor(Theme.fg(this.themeName))
+            .placeholderColor(Theme.muted(this.themeName))
+            .height(42)
+            .padding({ left: 12, right: 12 })
+            .backgroundColor(Theme.card(this.themeName))
+            .borderRadius(10)
+            .maxLength(120)
+            .defaultFocus(true)
+            .onChange((value: string): void => {
+              this.editBookTitle = value;
+            })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Column({ space: 6 }) {
+          Text('作者')
+            .fontSize(10)
+            .fontColor(Theme.muted(this.themeName))
+            .letterSpacing(0.5)
+          TextInput({ text: this.editBookAuthor, placeholder: '作者（可留空）' })
+            .fontSize(14)
+            .fontColor(Theme.fg(this.themeName))
+            .placeholderColor(Theme.muted(this.themeName))
+            .height(42)
+            .padding({ left: 12, right: 12 })
+            .backgroundColor(Theme.card(this.themeName))
+            .borderRadius(10)
+            .maxLength(80)
+            .onChange((value: string): void => {
+              this.editBookAuthor = value;
+            })
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: 10 }) {
+          Button('取消')
+            .fontSize(13)
+            .fontColor(Theme.muted(this.themeName))
+            .backgroundColor(Theme.card(this.themeName))
+            .borderRadius(18)
+            .height(36)
+            .onClick((): void => {
+              this.cancelBookEdit();
+            })
+          Button('保存')
+            .fontSize(13)
+            .fontColor(Theme.bg(this.themeName))
+            .backgroundColor(Theme.accent(this.themeName))
+            .borderRadius(18)
+            .height(36)
+            .onClick((): void => {
+              this.saveBookEdit();
+            })
+        }
+        .width('100%')
+        .justifyContent(FlexAlign.End)
+      }
+      .width(this.isWide ? 420 : '88%')
+      .padding(20)
+      .backgroundColor(Theme.surface(this.themeName))
+      .borderRadius(18)
+      .border({ width: 1, color: Theme.line(this.themeName) })
+      .shadow({ radius: 28, color: '#33000000', offsetX: 0, offsetY: 10 })
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
   privacyGate() {
     Column() {
       if (this.privacyDeclined) {
@@ -4552,6 +4748,10 @@ struct Index {
           .objectFit(ImageFit.Cover)
           .backgroundColor(Theme.bg(this.themeName))
           .hitTestBehavior(HitTestMode.Transparent)
+      }
+
+      if (this.editBookId.length > 0) {
+        this.editBookOverlay()
       }
 
       // AGC requires the policy to be presented before any personal data is
